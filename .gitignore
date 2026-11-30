@@ -40,6 +40,9 @@ venv.bak/
 *.swp
 *.swo
 
+# Temporary scratch directory
+scratch/
+
 # OS & Office lock files
 Thumbs.db
 Desktop.ini

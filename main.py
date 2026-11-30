@@ -23,10 +23,10 @@ def run_pipeline(target_date: date = None, open_files: bool = False):
     target = target_date or date.today()
     manifest = OUTPUT_DIR / f"PIB_UPSC_Daily_{target.isoformat()}_status.json"
     with RunStatus(manifest, target) as status:
-        return _run_pipeline(target, open_files, status)
+        return _run_pipeline(target, open_files, status, is_today_run=(target_date is None))
 
 
-def _run_pipeline(target_date, open_files, status):
+def _run_pipeline(target_date, open_files, status, is_today_run: bool = False):
     """Executes the complete scrape -> classify -> document build pipeline."""
     target = target_date if target_date else date.today()
     date_code = target.strftime("%Y-%m-%d")
@@ -39,6 +39,19 @@ def _run_pipeline(target_date, open_files, status):
     scraper = PIBScraper()
     releases, formatted_date = scraper.fetch_releases(target_date=target)
     
+    # Smart Fallback: if running for current date without an explicit date and no releases are published yet
+    # (common when running between midnight and morning due to delayed runner queues),
+    # automatically fallback to yesterday's complete daily bulletin.
+    if not releases and is_today_run and target == date.today():
+        yesterday = target - timedelta(days=1)
+        print(f"[!] No PIB releases published for today ({formatted_date}) yet.")
+        print(f"[*] Activating Fallback -> Compiling yesterday's complete bulletin ({yesterday.strftime('%d %B %Y')})...")
+        target = yesterday
+        date_code = target.strftime("%Y-%m-%d")
+        status.path = OUTPUT_DIR / f"PIB_UPSC_Daily_{date_code}_status.json"
+        status.update(requested_date=date_code, effective_date=date_code)
+        releases, formatted_date = scraper.fetch_releases(target_date=target)
+
     if not releases:
         raise NoReleasesError(f"No PIB releases published for {formatted_date}; no reports generated.")
 
@@ -115,7 +128,7 @@ def _run_pipeline(target_date, open_files, status):
     return excel_path, docx_path, date_code, email_html_path, enriched
 
 
-def install_windows_task(run_time: str = "21:00"):
+def install_windows_task(run_time: str = "23:00"):
     """Registers a daily task in Windows Task Scheduler using schtasks.exe."""
     task_name = "PIB_UPSC_Daily_Automation"
     python_exe = sys.executable
@@ -151,7 +164,7 @@ def install_windows_task(run_time: str = "21:00"):
         print(f"[!] Error creating scheduled task: {res.stderr}")
 
 
-def run_scheduler_loop(run_time: str = "21:00"):
+def run_scheduler_loop(run_time: str = "23:00"):
     """Simple in-process daemon that sleeps until target time every day."""
     print(f"[*] Starting local scheduler daemon. Job will run every day at {run_time} (24-hr format).")
     print("[*] Press Ctrl+C to stop.")
@@ -172,8 +185,8 @@ def main():
     parser.add_argument("--today", action="store_true", help="Run extraction for today")
     parser.add_argument("--date", type=str, help="Run extraction for specific date (YYYY-MM-DD)")
     parser.add_argument("--open", action="store_true", help="Automatically open generated DOCX on completion")
-    parser.add_argument("--install-task", type=str, nargs="?", const="21:00", help="Install Windows Scheduled Task (default 21:00)")
-    parser.add_argument("--daemon", type=str, nargs="?", const="21:00", help="Run local scheduler loop at time HH:MM")
+    parser.add_argument("--install-task", type=str, nargs="?", const="23:00", help="Install Windows Scheduled Task (default 23:00)")
+    parser.add_argument("--daemon", type=str, nargs="?", const="23:00", help="Run local scheduler loop at time HH:MM (default 23:00)")
     parser.add_argument("--email", action="store_true", help="Dispatch generated files via email")
     parser.add_argument("--to", type=str, help="Comma-separated recipient email address(es)")
 

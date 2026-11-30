@@ -136,6 +136,13 @@ class ScraperFailureTests(unittest.TestCase):
         with self.assertRaises(ParseError):
             scraper.fetch_date_releases(TARGET)
 
+    def test_pib_extracts_span_heading_when_no_paragraphs(self):
+        scraper = PIBScraper()
+        html = '<div class="innner-page-main-about-us-content-right-part"><h2><span>Prime Minister meets with counterpart for bilateral strategic partnership discussions in detail.</span></h2></div>'
+        scraper._request_with_retry = Mock(return_value=Mock(text=html))
+        text = scraper.fetch_article_text("123")
+        self.assertIn("bilateral strategic partnership", text)
+
 
 class PipelineTests(unittest.TestCase):
     def setUp(self):
@@ -275,6 +282,21 @@ class PipelineTests(unittest.TestCase):
             completed_files(self.pib_manifest, "2026-11-17")
         with self.assertRaises(IncompleteRunError):
             completed_files(self.pib_manifest, TARGET.isoformat())
+
+    def test_smart_fallback_when_today_has_no_releases(self):
+        from datetime import timedelta
+        yesterday = date.today() - timedelta(days=1)
+        scraper = self.stack.enter_context(patch.object(pib, "PIBScraper")).return_value
+        scraper.fetch_releases.side_effect = [
+            ([], date.today().strftime("%d %B %Y")),
+            ([{"prid": "1", "headline": "Scholarship", "body_text": "Education details.",
+               "ministry": "Ministry of Education", "article_fetch_status": "ok",
+               "url": "https://www.pib.gov.in/"}], yesterday.strftime("%d %B %Y"))
+        ]
+        scraper.enrich_releases.side_effect = lambda rels: rels
+        res = pib.run_pipeline(target_date=None)
+        self.assertIsNotNone(res)
+        self.assertEqual(res[2], yesterday.isoformat())
 
 
 if __name__ == "__main__":

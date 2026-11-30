@@ -77,6 +77,18 @@ class PIBSelectionTests(unittest.TestCase):
         self.assertIn("scholarship", text)
         self.assertNotIn("navigation", text)
 
+    def test_live_body_id_takes_priority_over_language_controls(self):
+        scraper = PIBScraper()
+        scraper._request_with_retry = Mock(return_value=Mock(text='''
+            <div class="ReleaseLang">Language controls</div>
+            <div id="pibReleaseBody"><p>New scholarship funding for schoolchildren was approved.</p>
+            <p>New scholarship funding for schoolchildren was approved.</p></div>
+        '''))
+        text = scraper.fetch_article_text("1")
+        self.assertIn("scholarship", text)
+        self.assertEqual(text.count("scholarship"), 1)
+        self.assertNotIn("Language controls", text)
+
 
 class CGPSCSelectionTests(unittest.TestCase):
     def classify(self, title, body="", generated_headline=""):

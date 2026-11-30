@@ -171,12 +171,32 @@ class PIBScraper:
         try:
             resp = self._request_with_retry("GET", url)
             soup = BeautifulSoup(resp.text, "html.parser")
-            content = soup.select_one(".ReleaseLang, .innner-page-main-about-us, .release-content")
+            content = soup.select_one("#pibReleaseBody")
+            if content is None:
+                content = soup.select_one(".release-content, .innner-page-main-about-us-content-right-part")
+            if content is None:
+                content = soup.select_one(".innner-page-main-about-us, .ReleaseLang")
             if content is None:
                 logger.warning("Article body container missing for PRID %s", prid)
                 return ""
             paras = content.find_all(["p", "li", "tr"])
-            clean_paras = [p.get_text(" ", strip=True) for p in paras if len(p.get_text(strip=True)) > 25]
+            clean_paras = list(dict.fromkeys(
+                p.get_text(" ", strip=True) for p in paras if len(p.get_text(strip=True)) > 25
+            ))
+            # Fallback for releases formatted with headings, spans, or text blocks without standard <p> tags
+            if not clean_paras:
+                fallback_tags = content.find_all(["h2", "h3", "span", "div"])
+                clean_paras = list(dict.fromkeys(
+                    el.get_text(" ", strip=True) for el in fallback_tags
+                    if len(el.get_text(strip=True)) > 50 and not el.find(["p", "li", "tr", "h2", "h3", "span"])
+                ))
+            if not clean_paras:
+                meta_selectors = ".ReleaseDateSubHeaddateTime, .ReleaseLang, .RelTag, .RelLink, .pr-share, .ModalWindow, script, style, .MinistryNameSubhead"
+                for tag in content.select(meta_selectors):
+                    tag.decompose()
+                direct_text = content.get_text(" ", strip=True)
+                if len(direct_text) > 25:
+                    clean_paras = [direct_text]
             full_text = " ".join(clean_paras)
             return (full_text[:max_chars] if max_chars is not None else full_text).strip()
         except Exception as err:

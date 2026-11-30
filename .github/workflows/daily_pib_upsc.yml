@@ -2,8 +2,8 @@ name: Daily PIB UPSC Brief Automation
 
 on:
   schedule:
-    # Runs daily at 15:30 UTC = 09:00 PM IST (Evening comprehensive bulletin)
-    - cron: '30 15 * * *'
+    # Runs daily at 17:30 UTC = 11:00 PM IST (End-of-day comprehensive bulletin)
+    - cron: '30 17 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub web interface anytime
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$RUN_STATUS" = "complete"
-          test "$RUN_DATE" = "$(date +'%Y-%m-%d')"
+          test -n "$RUN_DATE"
           for path in "$RUN_DOCX" "$RUN_XLSX" "$RUN_HTML" "$RUN_MANIFEST"; do
             test -n "$path" && test -s "$path"
           done

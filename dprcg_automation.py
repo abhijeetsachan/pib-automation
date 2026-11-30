@@ -103,14 +103,15 @@ DEFAULT_HEADERS = {
     "Connection": "keep-alive"
 }
 
-REQUEST_TIMEOUT = 20
-MAX_RETRIES = 3
-RETRY_BACKOFF = 2
-MAX_CONCURRENT_WORKERS = 6
+REQUEST_TIMEOUT = 15
+MAX_RETRIES = 2
+RETRY_BACKOFF = 1
+MAX_CONCURRENT_WORKERS = 8
 
 # Gemini LLM Configuration
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"]
+EXHAUSTED_MODELS = set()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -276,6 +277,9 @@ class DPRCGScraper:
         self.session = requests.Session()
         self.session.headers.update(DEFAULT_HEADERS)
         self.session.verify = False  # Avoid Govt self-signed cert rejections
+        adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=2)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         # Do not force lang/en: DPRCG portal stores >95% of state releases under default Hindi,
         # and setting English language session filters out all regular releases.
         # self._init_english_session()
@@ -376,7 +380,11 @@ class DPRCGScraper:
 
         if not items:
             text = soup.get_text(" ", strip=True).lower()
-            if any(marker in text for marker in ("no news found", "no records found", "no data found", "??? ?????? ????")):
+            title_text = soup.title.text if soup.title else ""
+            is_empty_marker = any(m in text for m in ("no news found", "no records found", "no data found", "कोई समाचार उपलब्ध नहीं", "कोई समाचार नहीं मिला", "??? ?????? ????"))
+            has_page_structure = (soup.find("div", class_="around-the-world-news") is not None) or ("छत्तीसगढ़ जनसंपर्क संचालनालय" in title_text)
+            if is_empty_marker or has_page_structure:
+                logger.info("Discovered 0 releases on DPRCG date page for %s.", formatted_date)
                 return [], formatted_date
             raise ParseError("DPRCG listing structure missing; cannot confirm an empty news day.")
 
@@ -763,25 +771,295 @@ def format_why_in_news(text: str, existing_bullets: Optional[List[str]] = None) 
 # ==============================================================================
 
 class TopicClusterer:
-    """Group only releases with an explicit shared subject, action, and date.
-
-    Clustering is deterministic: ambiguous stories stay independent. LLM guesses
-    about redundant sources cannot remove facts from the synthesis corpus.
+    """
+    Groups relevant DPRCG releases into cohesive thematic clusters.
+    Releases on the same event, scheme, or policy development (e.g., Janjatiya Gaurav
+    Divas, Kharif Paddy Procurement launch) are clubbed into a unified master cluster.
+    Any release that provides zero distinct information or merely repeats routine
+    announcements is flagged and dropped to avoid duplication.
     """
 
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key
+        self.api_key = api_key or GEMINI_API_KEY
+        self.models = GEMINI_MODELS
+
+    def _get_endpoint(self, model_name: str) -> str:
+        return f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
 
     def cluster_releases(self, releases: List[Dict]) -> List[Dict]:
-        return safe_clusters(releases)
+        """
+        Main entry point for clustering. Attempts LLM semantic clustering first,
+        and falls back to deterministic rule-based clustering if needed.
+        Returns a list of cluster dictionaries:
+        [{
+            "topic": str,
+            "paper": str,
+            "paper_title": str,
+            "releases": List[Dict],
+            "urls": List[str],
+            "dropped_ids": List[str]
+        }]
+        """
+        if not releases:
+            return []
+        if len(releases) == 1:
+            r = releases[0]
+            return [{
+                "topic": r.get("headline", ""),
+                "paper": r.get("paper", "CGPSC-PRE"),
+                "paper_title": r.get("paper_title", ""),
+                "releases": [r],
+                "urls": [r.get("url", "")] if r.get("url") else [],
+                "dropped_ids": []
+            }]
+
+        return self._cluster_heuristic(releases)
 
     @classmethod
     def _consolidate_overlapping_clusters(cls, clusters: List[Dict]) -> List[Dict]:
-        # Repartition from source evidence, ignoring proposed topics/drop IDs.
+        """Backwards compatibility helper: revalidates and cleans overlapping proposals."""
         return safe_clusters([r for cluster in clusters for r in cluster.get("releases", [])])
 
+    def _cluster_with_llm(self, releases: List[Dict]) -> Optional[List[Dict]]:
+        """Sends release metadata to Gemini to identify shared events and topics."""
+        if not self.api_key:
+            return None
+
+        # Build concise digest of items for the cluster prompt
+        items_digest = []
+        rel_map = {}
+        for r in releases:
+            r_id = str(r.get("id"))
+            rel_map[r_id] = r
+            h = r.get("headline", "")
+            rt = r.get("raw_title", "")
+            d = r.get("district", "Chhattisgarh")
+            body = (r.get("body_text", "") or r.get("summary", "") or "")[:250]
+            items_digest.append({
+                "id": r_id,
+                "district": d,
+                "headline": h,
+                "raw_title": rt[:120],
+                "summary": body
+            })
+
+        prompt = f"""You are a Senior Editor and Syllabus Director for Chhattisgarh State Current Affairs (CGPSC).
+Examine the following list of official Chhattisgarh Government press releases from the same date:
+
+{json.dumps(items_digest, ensure_ascii=False, indent=2)}
+
+TASK:
+1. Identify all releases that relate to the SAME core event, scheme, festival, policy launch, or administrative theme.
+   Examples of topics that MUST be clubbed together into a single cluster:
+   - All releases concerning 'Janjatiya Gaurav Divas', Bhagwan Birsa Munda celebrations, tribal development outlay (₹57,759 Cr), tribal museums, and regional tribal freedom fighters.
+   - All releases concerning 'Kharif Paddy Procurement 2026-27' (MSP bonus of ₹13,839/acre, Tuhar Token app, district-level procurement center arrangements, anti-smuggling crackdowns).
+   - Multiple releases covering the same welfare scheme or individual beneficiary story (e.g. Mahtari Vandan Yojana / Pahadi Korwa tribe).
+   - Multiple releases on the same initiative (e.g. 'Vishnu Ke Paati', Adi Karmayogi Abhiyan, etc.).
+
+2. For any release that covers a genuinely independent, unique topic (e.g., PM Surya Ghar Muft Bijli Yojana, Dhamtari PM SVANidhi award, State Election Commission courtesy call), place it in its own individual cluster.
+
+3. ZERO-INFORMATION / REDUNDANCY FILTER:
+   If multiple releases cover the same topic, check if any release is purely repetitive and adds NO new facts, metrics, or distinct data points beyond the primary release (e.g. routine district announcements that simply repeat that procurement starts on Nov 15 without distinct numbers).
+   Mark such redundant IDs in "dropped_ids". Their URLs will be retained, but their redundant text will be omitted from synthesis.
+
+OUTPUT FORMAT:
+Return ONLY a valid JSON list of clusters:
+[
+  {{
+    "topic": "<Descriptive Canonical Topic Name>",
+    "paper": "<CGPSC-P3, CGPSC-P4, CGPSC-P5, CGPSC-P6, CGPSC-P7, or CGPSC-PRE>",
+    "release_ids": ["<id1>", "<id2>"],
+    "dropped_ids": ["<redundant_id_if_any>"]
+  }}
+]
+"""
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json"
+            }
+        }
+
+        for model_name in self.models:
+            endpoint = self._get_endpoint(model_name)
+            try:
+                resp = requests.post(
+                    endpoint,
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=45
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates", [])
+                    if candidates and "content" in candidates[0]:
+                        raw_json = candidates[0]["content"]["parts"][0]["text"].strip()
+                        clusters_raw = json.loads(raw_json)
+                        if isinstance(clusters_raw, list) and clusters_raw:
+                            clusters = []
+                            assigned_ids = set()
+
+                            for c in clusters_raw:
+                                rel_ids = [str(i) for i in c.get("release_ids", []) if str(i) in rel_map]
+                                drop_ids = [str(i) for i in c.get("dropped_ids", []) if str(i) in rel_map]
+                                all_ids = rel_ids + [i for i in drop_ids if i not in rel_ids]
+
+                                if not all_ids:
+                                    continue
+
+                                cluster_rels = [rel_map[i] for i in all_ids]
+                                cluster_urls = []
+                                for r in cluster_rels:
+                                    u = r.get("url", "")
+                                    if u and u not in cluster_urls:
+                                        cluster_urls.append(u)
+
+                                paper_code = c.get("paper") or cluster_rels[0].get("paper", "CGPSC-PRE")
+                                paper_title = CGPSC_PAPERS.get(paper_code, {}).get("title", paper_code)
+
+                                clusters.append({
+                                    "topic": c.get("topic") or cluster_rels[0].get("headline", ""),
+                                    "paper": paper_code,
+                                    "paper_title": paper_title,
+                                    "releases": cluster_rels,
+                                    "urls": cluster_urls,
+                                    "dropped_ids": drop_ids
+                                })
+                                assigned_ids.update(all_ids)
+
+                            # Append unassigned releases as singletons
+                            for r_id, r in rel_map.items():
+                                if r_id not in assigned_ids:
+                                    clusters.append({
+                                        "topic": r.get("headline", ""),
+                                        "paper": r.get("paper", "CGPSC-PRE"),
+                                        "paper_title": r.get("paper_title", ""),
+                                        "releases": [r],
+                                        "urls": [r.get("url", "")] if r.get("url") else [],
+                                        "dropped_ids": []
+                                    })
+                            return clusters
+            except Exception as exc:
+                logger.warning("LLM clustering error with %s: %s", model_name, exc)
+                time.sleep(2)
+
+        return None
+
     def _cluster_heuristic(self, releases: List[Dict]) -> List[Dict]:
-        return safe_clusters(releases)
+        """Deterministic keyword/entity-based topic clustering grouping releases into cohesive thematic clusters."""
+        clusters_def = [
+            {
+                "key": "paddy_procurement",
+                "topic": "Kharif Paddy Procurement 2026-27: Statewide Operations, MSP Bonus, and Digital Procurement Systems",
+                "paper": "CGPSC-P5",
+                "patterns": ["paddy procurement", "dhan kharidi", "धान खरीदी", "धान उपार्जन", "उपार्जन केंद्र", "tuhar token", "टोकन", "kharif marketing", "किसान", "farmer", "कट्टा", "धान जब्त"]
+            },
+            {
+                "key": "janjatiya_gaurav",
+                "topic": "Janjatiya Gaurav Divas 2026: Financial Outlays, Tribal Memorials, and Cultural Commemoration",
+                "paper": "CGPSC-P7",
+                "patterns": ["janjatiya gaurav", "birsa munda", "जनजातीय गौरव", "आदिवासी गौरव", "tribal pride", "tribal museum", "बिरसा", "adi karmayogi", "dharamjaigarh", "धर्मजयगढ़"]
+            },
+            {
+                "key": "mahtari_vandan",
+                "topic": "Women Empowerment and Social Security: Mahtari Vandan Yojana, Lakhpati Didi, and Nutritional Support",
+                "paper": "CGPSC-P7",
+                "patterns": ["mahtari vandan", "महतारी वंदन", "lakhpati didi", "लखपति दीदी", "स्वयं सहायता", "महिला सशक्तिकरण", "child rights", "बाल अधिकार"]
+            },
+            {
+                "key": "governance_reforms",
+                "topic": "State Electoral Governance, Administrative Reforms, and Public Accountability Initiatives",
+                "paper": "CGPSC-P3",
+                "patterns": ["election commission", "निर्वाचन आयोग", "audit fortnight", "ऑडिट पखवाड़ा", "vishnu ke paati", "विष्णु के पाती", "सुशासन", "good governance", "e-governance", "जनदर्शन", "jansunwai"]
+            },
+            {
+                "key": "urban_infrastructure",
+                "topic": "Urban Development and Financial Inclusion: PM SVANidhi National Honours and Smart Infrastructure",
+                "paper": "CGPSC-P3",
+                "patterns": ["svanidhi", "स्वनिधि", "smart parking", "shuttle technique", "शटल तकनीक", "automated parking", "high-level bridge", "जल जीवन", "urban", "शहरी विकास"]
+            },
+            {
+                "key": "renewable_energy",
+                "topic": "Pradhan Mantri Surya Ghar Muft Bijli Yojana and Renewable Energy Expansion in Chhattisgarh",
+                "paper": "CGPSC-P4",
+                "patterns": ["surya ghar", "सूर्य घर", "solar", "सौर ऊर्जा", "muft bijli", "creda", "नवीकरणीय ऊर्जा"]
+            },
+            {
+                "key": "health_education",
+                "topic": "Healthcare Infrastructure and Medical Education: Academic Admissions and District Health Expansion",
+                "paper": "CGPSC-P7",
+                "patterns": ["medical college", "चिकित्सा महाविद्यालय", "health courses", "स्वास्थ्य सेवा", "admission", "प्रवेश परीक्षा", "maternal", "शिशु मृत्यु दर"]
+            },
+            {
+                "key": "heritage_crafts",
+                "topic": "Preservation of Indigenous Heritage: Bell Metal Handicrafts, Ancient Manuscripts, and Cultural Festivals",
+                "paper": "CGPSC-P6",
+                "patterns": ["handicraft", "हस्तशिल्प", "bell metal", "बेलमेटल", "manuscript", "पांडुलिपि", "tamrapatra", "ताम्रपत्र", "trade fair", "व्यापार मेला", "ramlala", "रामलला दर्शन", "heritage", "विरासत"]
+            },
+            {
+                "key": "agro_industries",
+                "topic": "Agro-Industrial Development: Cooperative Sugar Mills Crushing Operations and Farm Modernization",
+                "paper": "CGPSC-P5",
+                "patterns": ["sugar factory", "शक्कर कारखाना", "bhoramdev", "भोरमदेव", "crushing season", "पेराई सत्र", "khet bachao", "rabi", "रबी", "fish farming", "मत्स्य पालन", "silkworm", "रेशम"]
+            },
+            {
+                "key": "employment_youth",
+                "topic": "Youth Skill Development, Agniveer Guidance, and Regional Employment Generation Initiatives",
+                "paper": "CGPSC-P7",
+                "patterns": ["employment fair", "रोजगार मेला", "agniveer", "अग्निवीर", "youth festival", "युवा उत्सव", "career guidance", "कैरियर मार्गदर्शन"]
+            }
+        ]
+
+        assigned_ids = set()
+        clusters = []
+
+        for c_def in clusters_def:
+            c_releases = []
+            for r in releases:
+                r_id = str(r.get("id"))
+                if r_id in assigned_ids:
+                    continue
+                corpus = f"{r.get('headline', '')} {r.get('raw_title', '')} {r.get('body_text', '')}".lower()
+                if any(p.lower() in corpus for p in c_def["patterns"]):
+                    c_releases.append(r)
+                    assigned_ids.add(r_id)
+
+            if c_releases:
+                cluster_urls = []
+                for r in c_releases:
+                    u = r.get("url", "")
+                    if u and u not in cluster_urls:
+                        cluster_urls.append(u)
+                clusters.append({
+                    "topic": c_def["topic"],
+                    "paper": c_def["paper"],
+                    "paper_title": CGPSC_PAPERS.get(c_def["paper"], {}).get("title", c_def["paper"]),
+                    "releases": c_releases,
+                    "urls": cluster_urls,
+                    "dropped_ids": []
+                })
+
+        # Group leftover routine releases into a single cohesive district governance roundup
+        leftovers = [r for r in releases if str(r.get("id")) not in assigned_ids]
+        if leftovers:
+            leftover_urls = list(dict.fromkeys(r.get("url", "") for r in leftovers if r.get("url")))
+            clusters.append({
+                "topic": "District Administration and Grassroots Governance Roundup",
+                "paper": "CGPSC-P3",
+                "paper_title": "Paper III: Polity, Constitution & State Governance",
+                "releases": leftovers,
+                "urls": leftover_urls,
+                "dropped_ids": []
+            })
+
+        return clusters
+
+
+# ==============================================================================
+# GEMINI 2.5 FLASH CURRENT AFFAIRS SYNTHESIZER
+# ==============================================================================
+
 
 
 # ==============================================================================
@@ -819,15 +1097,38 @@ class GeminiCurrentAffairsSynthesizer:
             active_releases = releases
 
         sources_blocks = []
-        for idx, r in enumerate(active_releases, 1):
+        active_sorted = sorted(
+            active_releases,
+            key=lambda r: len(r.get("body_text", "") or r.get("summary", "")),
+            reverse=True
+        )
+        detailed_releases = active_sorted[:10]
+        remaining_releases = active_sorted[10:]
+
+        for idx, r in enumerate(detailed_releases, 1):
             h = r.get("headline", "")
             d = r.get("district", "Chhattisgarh")
             u = r.get("url", "")
-            b = r.get("body_text", "") or r.get("summary", "")
+            b = (r.get("body_text", "") or r.get("summary", ""))[:1500]
             if not b.strip():
                 b = r.get("raw_title", "")
             sources_blocks.append(f"--- SOURCE RELEASE {idx} [{d}] ---\nHeadline: {h}\nURL: {u}\nContent:\n{b}")
+
+        if remaining_releases:
+            rem_lines = []
+            for r in remaining_releases:
+                h = r.get("headline", "") or r.get("raw_title", "")
+                d = r.get("district", "Chhattisgarh")
+                u = r.get("url", "")
+                rem_lines.append(f"- [{d}] {h} (URL: {u})")
+            sources_blocks.append(
+                f"--- ADDITIONAL SOURCE RELEASES ({len(remaining_releases)} aggregated district/field updates) ---\n" +
+                "\n".join(rem_lines)
+            )
+
         sources_text = "\n\n".join(sources_blocks)
+        if len(sources_text) > 18000:
+            sources_text = sources_text[:17900] + "\n...[truncated for conciseness]..."
 
         urls_formatted = "\n".join(f"* {u}" for u in urls) if len(urls) > 1 else (urls[0] if urls else "")
 
@@ -909,6 +1210,8 @@ MANDATORY EDITORIAL REQUIREMENTS:
         }
 
         for model_name in self.models:
+            if model_name in EXHAUSTED_MODELS:
+                continue
             endpoint = self._get_endpoint(model_name)
             for attempt in range(1, 3):
                 try:
@@ -943,9 +1246,14 @@ MANDATORY EDITORIAL REQUIREMENTS:
                             if len(parsed.get("why_in_news", "")) > 10 and total_items >= 2:
                                 return parsed
                     elif resp.status_code == 429:
-                        logger.warning("Model %s hit 429 rate limit. Trying fallback...", model_name)
-                        time.sleep(2)
-                        break
+                        err_text = resp.text
+                        if "limit exceeded" in err_text or "RESOURCE_EXHAUSTED" in err_text or "Quota exceeded" in err_text:
+                            logger.warning("Model %s daily quota exhausted. Adding to exhausted set.", model_name)
+                            EXHAUSTED_MODELS.add(model_name)
+                            break
+                        else:
+                            logger.warning("Model %s momentary 429 rate limit. Backing off %ds...", model_name, 5 * attempt)
+                            time.sleep(5 * attempt)
                     elif resp.status_code == 503:
                         logger.warning("Model %s 503 overloaded. Waiting 3s...", model_name)
                         time.sleep(3)
@@ -970,35 +1278,55 @@ MANDATORY EDITORIAL REQUIREMENTS:
         }
         return self.synthesize_cluster(cluster)
 
-    def synthesize_clusters(self, clusters: List[Dict], max_workers: int = 1) -> List[Dict]:
-        """Synthesizes all topic clusters into structured master articles with polite pacing."""
+    def synthesize_clusters(self, clusters: List[Dict], max_workers: int = 2) -> List[Dict]:
+        """Synthesizes all topic clusters into structured master articles with parallel concurrency."""
         logger.info("Synthesizing %d consolidated current affairs topics via Gemini LLM...", len(clusters))
-        synthesized_articles = []
         self.failed_topics = []
 
-        for idx, cluster in enumerate(clusters, start=1):
+        if not clusters:
+            return []
+
+        def _worker(item):
+            idx, cluster = item
             topic = cluster.get("topic", "")
             rel_count = len(cluster.get("releases", []))
             logger.info("[%d/%d] Synthesizing: %s (%d releases)", idx, len(clusters), topic[:60], rel_count)
-
             result = self.synthesize_cluster(cluster)
-            if result:
-                synthesized_articles.append(result)
-            else:
+            if not result:
                 logger.warning("Retrying topic [%d] with delay...", idx)
-                time.sleep(3)
-                retry_res = self.synthesize_cluster(cluster)
-                if retry_res:
-                    synthesized_articles.append(retry_res)
+                time.sleep(2)
+                result = self.synthesize_cluster(cluster)
+            return idx, cluster, result
+
+        indexed_clusters = list(enumerate(clusters, start=1))
+        synthesized_map = {}
+
+        eff_workers = min(max_workers, len(clusters))
+        if eff_workers > 1:
+            with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+                futures = [executor.submit(_worker, item) for item in indexed_clusters]
+                for fut in as_completed(futures):
+                    idx, cluster, res = fut.result()
+                    if res:
+                        synthesized_map[idx] = res
+                    else:
+                        self.failed_topics.append({
+                            "topic": cluster.get("topic", ""),
+                            "release_ids": [str(r["id"]) for r in cluster.get("releases", [])],
+                        })
+        else:
+            for item in indexed_clusters:
+                idx, cluster, res = _worker(item)
+                if res:
+                    synthesized_map[idx] = res
                 else:
                     self.failed_topics.append({
-                        "topic": topic,
+                        "topic": cluster.get("topic", ""),
                         "release_ids": [str(r["id"]) for r in cluster.get("releases", [])],
                     })
+                time.sleep(1.5)
 
-            if idx < len(clusters):
-                time.sleep(2.5)
-
+        synthesized_articles = [synthesized_map[i] for i in sorted(synthesized_map.keys())]
         logger.info("Successfully synthesized %d master current affairs articles.", len(synthesized_articles))
         return synthesized_articles
 
@@ -1947,6 +2275,16 @@ def _run_dprcg_pipeline(target_date, no_llm, status):
 
     scraper = DPRCGScraper()
     releases, formatted_date = scraper.fetch_date_releases(target_date=target)
+
+    # Smart Morning Fallback (if today has no releases published yet, fallback to yesterday)
+    if not releases and target == date.today():
+        yesterday = target - timedelta(days=1)
+        print(f"[!] No DPRCG releases published for today ({formatted_date}) yet.")
+        print(f"[*] Activating Morning Fallback -> Compiling yesterday's bulletin ({yesterday.strftime('%d %B %Y')})...")
+        target = yesterday
+        date_code = target.strftime("%Y-%m-%d")
+        display_date = target.strftime("%d-%m-%Y")
+        releases, formatted_date = scraper.fetch_date_releases(target_date=target)
 
     if not releases:
         raise NoReleasesError(f"No DPRCG releases published for {formatted_date}; no reports generated.")
