@@ -2381,6 +2381,45 @@ def _run_dprcg_pipeline(target_date, no_llm, status):
     status.update(status=outcome, files=files, expected_topics=len(clusters),
                   completed_topics=len(synthesized_articles), failed_topics=[])
     print(f"\n[*] DPRCG run status: {outcome}.")
+
+    # Automated Google Chat notification if configured in .env or environment
+    chat_webhook = os.environ.get("GOOGLE_CHAT_WEBHOOK_URL", "").strip()
+    if chat_webhook:
+        try:
+            from google_chat_notifier import send_dprcg_to_google_chat
+            print("\n" + "=" * 70)
+            print("  FORWARDING DPRCG BULLETIN TO GOOGLE CHAT SPACE")
+            print("=" * 70)
+            send_dprcg_to_google_chat(
+                webhook_url=chat_webhook,
+                target_date=display_date,
+                docx_path=saved_docx,
+                txt_path=saved_txt,
+                excel_path=saved_excel,
+                topics=synthesized_articles,
+                total_releases=len(processed),
+                post_full_text=True
+            )
+        except Exception as err:
+            logger.warning("Google Chat forwarding failed: %s", err)
+
+    # Automated Email dispatch if configured in .env or environment
+    mail_user = os.environ.get("MAIL_USERNAME", "").strip()
+    mail_pass = os.environ.get("MAIL_PASSWORD", "").strip()
+    if mail_user and mail_pass:
+        try:
+            from send_email import send_dprcg_daily_email
+            print("\n" + "=" * 70)
+            print("  DISPATCHING DPRCG DAILY BULLETIN & ATTACHMENTS VIA EMAIL")
+            print("=" * 70)
+            send_dprcg_daily_email(
+                target_date=date_code,
+                synthesized_articles=synthesized_articles,
+                processed_releases=processed
+            )
+        except Exception as err:
+            logger.warning("DPRCG email dispatch failed: %s", err)
+
     return saved_docx, saved_txt, saved_excel
 
 
@@ -2396,6 +2435,22 @@ def main():
         "--no-llm",
         action="store_true",
         help="Skip LLM synthesis and only generate the Excel report."
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Forward generated summary and bulletin to Google Chat Space."
+    )
+    parser.add_argument(
+        "--email",
+        action="store_true",
+        help="Dispatch generated files and bulletin via email."
+    )
+    parser.add_argument(
+        "--to",
+        type=str,
+        default=None,
+        help="Recipient email address(es), comma-separated."
     )
 
     args = parser.parse_args()
