@@ -134,7 +134,7 @@ def install_windows_task(run_time: str = "23:00"):
     python_exe = sys.executable
     script_path = str(Path(__file__).resolve())
     
-    command = f'"{python_exe}" "{script_path}" --today'
+    command = f'"{python_exe}" "{script_path}" --today --email'
     schtasks_cmd = [
         "schtasks", "/Create",
         "/SC", "DAILY",

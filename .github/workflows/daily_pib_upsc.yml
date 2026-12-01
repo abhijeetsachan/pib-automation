@@ -2,8 +2,8 @@ name: Daily PIB UPSC Brief Automation
 
 on:
   schedule:
-    # Runs daily at 17:30 UTC = 11:00 PM IST (End-of-day comprehensive bulletin)
-    - cron: '30 17 * * *'
+    # Runs daily at 17:27 UTC = 10:57 PM IST (off-peak minute to avoid :30 UTC queue congestion)
+    - cron: '27 17 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub web interface anytime
 
 permissions:
