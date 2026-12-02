@@ -2,12 +2,26 @@ name: Daily PIB UPSC Brief Automation
 
 on:
   schedule:
-    # Runs daily at 17:27 UTC = 10:57 PM IST (off-peak minute to avoid :30 UTC queue congestion)
-    - cron: '27 17 * * *'
+    # Staggered off-peak UTC crons (avoiding :00/:30 congestion) so missed/dropped ticks recover automatically:
+    # 17:17 UTC = 10:47 PM IST (Primary EOD run)
+    # 17:53 UTC = 11:23 PM IST (Backup #1)
+    # 18:37 UTC = 12:07 AM IST (Backup #2)
+    - cron: '17 17 * * *'
+    - cron: '53 17 * * *'
+    - cron: '37 18 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub web interface anytime
+    inputs:
+      date:
+        description: 'Optional target date (YYYY-MM-DD); leave blank for today'
+        required: false
+        default: ''
 
 permissions:
   contents: write
+
+concurrency:
+  group: pib-daily-pipeline
+  cancel-in-progress: false
 
 jobs:
   run-pib-automation:
@@ -35,11 +49,22 @@ jobs:
 
       - name: Execute Daily PIB Pipeline
         id: pipeline
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DATE: ${{ github.event.inputs.date }}
         run: |
-          python main.py --today
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            git pull --rebase origin main || true
+            python main.py --eod --skip-if-done
+          elif [ -n "$INPUT_DATE" ]; then
+            python main.py --date "$INPUT_DATE"
+          else
+            python main.py --today
+          fi
 
       - name: Validate Current Run Artifacts
         id: files
+        if: steps.pipeline.outputs.skipped != 'true'
         env:
           RUN_STATUS: ${{ steps.pipeline.outputs.status }}
           RUN_DOCX: ${{ steps.pipeline.outputs.docx }}
@@ -62,6 +87,7 @@ jobs:
           echo "attachments=$RUN_DOCX,$RUN_XLSX" >> "$GITHUB_OUTPUT"
 
       - name: Upload Daily Brief Artifacts
+        if: steps.pipeline.outputs.skipped != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pib-daily-brief-${{ steps.files.outputs.date_code }}
@@ -74,7 +100,7 @@ jobs:
           retention-days: 30
 
       - name: Dispatch Email to Recipient
-        if: ${{ env.MAIL_USERNAME != '' && env.MAIL_PASSWORD != '' }}
+        if: ${{ steps.pipeline.outputs.skipped != 'true' && env.MAIL_USERNAME != '' && env.MAIL_PASSWORD != '' }}
         uses: dawidd6/action-send-mail@v4
         with:
           server_address: smtp.gmail.com
@@ -83,17 +109,19 @@ jobs:
           username: ${{ secrets.MAIL_USERNAME }}
           password: ${{ secrets.MAIL_PASSWORD }}
           subject: 🇮🇳 PIB UPSC Daily Compilation - ${{ steps.files.outputs.date_code }}
-          to: ${{ secrets.MAIL_TO }}
+          to: ${{ secrets.MAIL_TO || secrets.MAIL_USERNAME }}
           from: PIB UPSC Automation <${{ secrets.MAIL_USERNAME }}>
           html_body: file://${{ steps.files.outputs.email_html }}
           attachments: ${{ steps.files.outputs.attachments }}
 
       - name: Commit and Push Daily Archive
+        if: steps.pipeline.outputs.skipped != 'true'
         env:
           RUN_DOCX: ${{ steps.files.outputs.docx }}
           RUN_XLSX: ${{ steps.files.outputs.xlsx }}
           RUN_HTML: ${{ steps.files.outputs.email_html }}
           RUN_MANIFEST: ${{ steps.files.outputs.manifest }}
+          RUN_DATE: ${{ steps.files.outputs.date_code }}
         run: |
           git config --global user.name "PIB Automation Bot"
           git config --global user.email "bot@pib-upsc.internal"
@@ -101,6 +129,7 @@ jobs:
           if git diff --staged --quiet; then
             echo "No new files to commit."
           else
-            git commit -m "Auto-archive: Daily PIB UPSC Brief $(date +'%Y-%m-%d')"
+            git commit -m "Auto-archive: Daily PIB UPSC Brief $RUN_DATE"
+            git pull --rebase --autostash origin main
             git push
           fi

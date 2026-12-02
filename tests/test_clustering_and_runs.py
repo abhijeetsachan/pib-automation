@@ -298,6 +298,41 @@ class PipelineTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertEqual(res[2], yesterday.isoformat())
 
+    def test_eod_date_resolution_and_idempotency(self):
+        from datetime import datetime
+        self.assertEqual(pib.resolve_eod_date(datetime(2026, 12, 2, 9, 0)), date(2026, 12, 1))
+        self.assertEqual(pib.resolve_eod_date(datetime(2026, 12, 2, 23, 0)), date(2026, 12, 2))
+
+        for suffix in (".docx", ".xlsx", "_email.html"):
+            (self.root / f"PIB_UPSC_Daily_{TARGET.isoformat()}{suffix}").write_bytes(b"ok")
+
+        # Morning manual run must NOT skip the 11 PM EOD run
+        with RunStatus(self.pib_manifest, TARGET) as status:
+            status.update(status="complete", run_type="manual", files={
+                "docx": f"/home/runner/output/PIB_UPSC_Daily_{TARGET.isoformat()}.docx",
+                "xlsx": f"/home/runner/output/PIB_UPSC_Daily_{TARGET.isoformat()}.xlsx",
+                "email_html": f"/home/runner/output/PIB_UPSC_Daily_{TARGET.isoformat()}_email.html",
+            })
+        self.assertFalse(pib.is_eod_completed(TARGET))
+
+        # Completed EOD run MUST skip duplicate backup cron triggers (even across runner paths)
+        with RunStatus(self.pib_manifest, TARGET) as status:
+            status.update(status="complete", run_type="eod", files={
+                "docx": f"/home/runner/output/PIB_UPSC_Daily_{TARGET.isoformat()}.docx",
+                "xlsx": f"/home/runner/output/PIB_UPSC_Daily_{TARGET.isoformat()}.xlsx",
+                "email_html": f"/home/runner/output/PIB_UPSC_Daily_{TARGET.isoformat()}_email.html",
+            })
+        self.assertTrue(pib.is_eod_completed(TARGET))
+
+        gh_out = self.root / "gh_output.txt"
+        with patch.object(pib, "resolve_eod_date", return_value=TARGET), \
+             patch.object(pib, "PIBScraper") as scraper_cls, \
+             patch.dict("os.environ", {"GITHUB_OUTPUT": str(gh_out)}), \
+             patch("sys.argv", ["main.py", "--eod", "--skip-if-done"]):
+            pib.main()
+        scraper_cls.assert_not_called()
+        self.assertIn("skipped=true", gh_out.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

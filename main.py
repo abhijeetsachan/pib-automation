@@ -1,6 +1,7 @@
 """Main CLI entrypoint and orchestrator for PIB Daily UPSC Automation."""
 
 import argparse
+import json
 import sys
 import os
 import subprocess
@@ -19,14 +20,52 @@ from doc_builder import DocumentBuilder
 from run_status import RunStatus, NoReleasesError, IncompleteRunError
 
 
-def run_pipeline(target_date: date = None, open_files: bool = False):
+def resolve_eod_date(now: datetime = None) -> date:
+    """Resolve the target bulletin date for an end-of-day (11 PM) run.
+
+    If invoked before noon (e.g. a delayed cron or woken PC catching up after midnight),
+    targets yesterday's full day rather than today's partial morning releases.
+    """
+    current = now or datetime.now()
+    if current.hour < 12:
+        return current.date() - timedelta(days=1)
+    return current.date()
+
+
+def is_eod_completed(target: date) -> bool:
+    """Return True if an EOD run for target date has already completed with valid artifacts."""
+    manifest = OUTPUT_DIR / f"PIB_UPSC_Daily_{target.isoformat()}_status.json"
+    if not manifest.is_file():
+        return False
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if data.get("status") != "complete" or data.get("run_type") != "eod":
+        return False
+    if data.get("effective_date") != target.isoformat():
+        return False
+    files = data.get("files", {})
+    for key in ("docx", "xlsx", "email_html"):
+        raw = files.get(key)
+        if not raw:
+            return False
+        candidate = Path(raw)
+        if not candidate.is_file():
+            candidate = OUTPUT_DIR / Path(raw).name
+        if not candidate.is_file() or candidate.stat().st_size == 0:
+            return False
+    return True
+
+
+def run_pipeline(target_date: date = None, open_files: bool = False, run_type: str = "manual"):
     target = target_date or date.today()
     manifest = OUTPUT_DIR / f"PIB_UPSC_Daily_{target.isoformat()}_status.json"
     with RunStatus(manifest, target) as status:
-        return _run_pipeline(target, open_files, status, is_today_run=(target_date is None))
+        return _run_pipeline(target, open_files, status, is_today_run=(target_date is None), run_type=run_type)
 
 
-def _run_pipeline(target_date, open_files, status, is_today_run: bool = False):
+def _run_pipeline(target_date, open_files, status, is_today_run: bool = False, run_type: str = "manual"):
     """Executes the complete scrape -> classify -> document build pipeline."""
     target = target_date if target_date else date.today()
     date_code = target.strftime("%Y-%m-%d")
@@ -112,7 +151,7 @@ def _run_pipeline(target_date, open_files, status, is_today_run: bool = False):
     files = {"xlsx": excel_path, "docx": docx_path, "email_html": email_html_path}
     if not all(Path(path).is_file() and Path(path).stat().st_size > 0 for path in files.values()):
         raise IncompleteRunError("Required output artifacts were not generated.")
-    status.update(status="complete", files=files)
+    status.update(status="complete", files=files, run_type=run_type)
 
     print(f"[✓] Generated Excel: {excel_path}")
     print(f"[✓] Generated Word:       {docx_path}")
@@ -134,7 +173,7 @@ def install_windows_task(run_time: str = "23:00"):
     python_exe = sys.executable
     script_path = str(Path(__file__).resolve())
     
-    command = f'"{python_exe}" "{script_path}" --today --email'
+    command = f'"{python_exe}" "{script_path}" --eod --skip-if-done --email'
     schtasks_cmd = [
         "schtasks", "/Create",
         "/SC", "DAILY",
@@ -183,6 +222,8 @@ def run_scheduler_loop(run_time: str = "23:00"):
 def main():
     parser = argparse.ArgumentParser(description="PIB UPSC Daily Headline Automation")
     parser.add_argument("--today", action="store_true", help="Run extraction for today")
+    parser.add_argument("--eod", action="store_true", help="Target end-of-day bulletin (today if >=12:00, yesterday if <12:00)")
+    parser.add_argument("--skip-if-done", action="store_true", help="Skip cleanly if EOD run for target date already completed")
     parser.add_argument("--date", type=str, help="Run extraction for specific date (YYYY-MM-DD)")
     parser.add_argument("--open", action="store_true", help="Automatically open generated DOCX on completion")
     parser.add_argument("--install-task", type=str, nargs="?", const="23:00", help="Install Windows Scheduled Task (default 23:00)")
@@ -201,15 +242,28 @@ def main():
         return
 
     target = None
+    run_type = "manual"
     if args.date:
         try:
             target = datetime.strptime(args.date, "%Y-%m-%d").date()
         except ValueError:
             print("[!] Invalid date format. Use YYYY-MM-DD (e.g. 2026-10-04).")
             sys.exit(2)
+    elif args.eod:
+        target = resolve_eod_date()
+        run_type = "eod"
+
+    if args.skip_if_done and target and is_eod_completed(target):
+        print(f"[✓] EOD bulletin for {target.isoformat()} is already complete. Skipping duplicate run.")
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as gh_out:
+                gh_out.write("skipped=true\n")
+                gh_out.write(f"date_code={target.isoformat()}\n")
+        return
 
     try:
-        res = run_pipeline(target_date=target, open_files=args.open)
+        res = run_pipeline(target_date=target, open_files=args.open, run_type=run_type)
     except RuntimeError as exc:
         print(f"[!] {exc}")
         sys.exit(1)
@@ -220,6 +274,7 @@ def main():
     if github_output and docx_path and excel_path:
         try:
             with open(github_output, "a", encoding="utf-8") as gh_out:
+                gh_out.write("skipped=false\n")
                 gh_out.write("status=complete\n")
                 gh_out.write(f"manifest={OUTPUT_DIR / ('PIB_UPSC_Daily_' + result_date_code + '_status.json')}\n")
                 gh_out.write(f"docx={docx_path}\n")
