@@ -302,6 +302,9 @@ class PipelineTests(unittest.TestCase):
         from datetime import datetime
         self.assertEqual(pib.resolve_eod_date(datetime(2026, 12, 2, 9, 0)), date(2026, 12, 1))
         self.assertEqual(pib.resolve_eod_date(datetime(2026, 12, 2, 23, 0)), date(2026, 12, 2))
+        self.assertEqual(pib.resolve_eod_run_type(datetime(2026, 12, 4, 12, 23)), "midday")
+        self.assertEqual(pib.resolve_eod_run_type(datetime(2026, 12, 4, 23, 0)), "eod")
+        self.assertEqual(pib.resolve_eod_run_type(datetime(2026, 12, 5, 5, 49)), "eod")
 
         for suffix in (".docx", ".xlsx", "_email.html"):
             (self.root / f"PIB_UPSC_Daily_{TARGET.isoformat()}{suffix}").write_bytes(b"ok")

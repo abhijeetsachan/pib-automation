@@ -32,6 +32,18 @@ def resolve_eod_date(now: datetime = None) -> date:
     return current.date()
 
 
+def resolve_eod_run_type(now: datetime = None) -> str:
+    """Classify an --eod invocation as 'eod' only during night/catch-up hours (>=22 or <12).
+
+    Afternoon runs (12:00-21:59, e.g. manual cron-job.org TEST RUN clicks) are tagged
+    'midday' so they never block the real 11:00 PM EOD bulletin via --skip-if-done.
+    """
+    current = now or datetime.now()
+    if current.hour >= 22 or current.hour < 12:
+        return "eod"
+    return "midday"
+
+
 def is_eod_completed(target: date) -> bool:
     """Return True if an EOD run for target date has already completed with valid artifacts."""
     manifest = OUTPUT_DIR / f"PIB_UPSC_Daily_{target.isoformat()}_status.json"
@@ -251,7 +263,7 @@ def main():
             sys.exit(2)
     elif args.eod:
         target = resolve_eod_date()
-        run_type = "eod"
+        run_type = resolve_eod_run_type()
 
     if args.skip_if_done and target and is_eod_completed(target):
         print(f"[✓] EOD bulletin for {target.isoformat()} is already complete. Skipping duplicate run.")
