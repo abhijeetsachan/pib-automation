@@ -21,7 +21,7 @@ from run_status import RunStatus, NoReleasesError, IncompleteRunError
 
 
 def resolve_eod_date(now: datetime = None) -> date:
-    """Resolve the target bulletin date for an end-of-day (11 PM) run.
+    """Resolve the target bulletin date for an end-of-day (9 PM) run.
 
     If invoked before noon (e.g. a delayed cron or woken PC catching up after midnight),
     targets yesterday's full day rather than today's partial morning releases.
@@ -33,13 +33,13 @@ def resolve_eod_date(now: datetime = None) -> date:
 
 
 def resolve_eod_run_type(now: datetime = None) -> str:
-    """Classify an --eod invocation as 'eod' only during night/catch-up hours (>=22 or <12).
+    """Classify an --eod invocation as 'eod' only during evening/catch-up hours (>=20 or <12).
 
-    Afternoon runs (12:00-21:59, e.g. manual cron-job.org TEST RUN clicks) are tagged
-    'midday' so they never block the real 11:00 PM EOD bulletin via --skip-if-done.
+    Afternoon runs (12:00-19:59, e.g. manual cron-job.org TEST RUN clicks) are tagged
+    'midday' so they never block the real 9:00 PM EOD bulletin via --skip-if-done.
     """
     current = now or datetime.now()
-    if current.hour >= 22 or current.hour < 12:
+    if current.hour >= 20 or current.hour < 12:
         return "eod"
     return "midday"
 
@@ -179,7 +179,7 @@ def _run_pipeline(target_date, open_files, status, is_today_run: bool = False, r
     return excel_path, docx_path, date_code, email_html_path, enriched
 
 
-def install_windows_task(run_time: str = "23:00"):
+def install_windows_task(run_time: str = "21:00"):
     """Registers a daily task in Windows Task Scheduler using schtasks.exe."""
     task_name = "PIB_UPSC_Daily_Automation"
     python_exe = sys.executable
@@ -215,7 +215,7 @@ def install_windows_task(run_time: str = "23:00"):
         print(f"[!] Error creating scheduled task: {res.stderr}")
 
 
-def run_scheduler_loop(run_time: str = "23:00"):
+def run_scheduler_loop(run_time: str = "21:00"):
     """Simple in-process daemon that sleeps until target time every day."""
     print(f"[*] Starting local scheduler daemon. Job will run every day at {run_time} (24-hr format).")
     print("[*] Press Ctrl+C to stop.")
@@ -238,8 +238,8 @@ def main():
     parser.add_argument("--skip-if-done", action="store_true", help="Skip cleanly if EOD run for target date already completed")
     parser.add_argument("--date", type=str, help="Run extraction for specific date (YYYY-MM-DD)")
     parser.add_argument("--open", action="store_true", help="Automatically open generated DOCX on completion")
-    parser.add_argument("--install-task", type=str, nargs="?", const="23:00", help="Install Windows Scheduled Task (default 23:00)")
-    parser.add_argument("--daemon", type=str, nargs="?", const="23:00", help="Run local scheduler loop at time HH:MM (default 23:00)")
+    parser.add_argument("--install-task", type=str, nargs="?", const="21:00", help="Install Windows Scheduled Task (default 21:00)")
+    parser.add_argument("--daemon", type=str, nargs="?", const="21:00", help="Run local scheduler loop at time HH:MM (default 21:00)")
     parser.add_argument("--email", action="store_true", help="Dispatch generated files via email")
     parser.add_argument("--to", type=str, help="Comma-separated recipient email address(es)")
 

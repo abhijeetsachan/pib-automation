@@ -1,16 +1,7 @@
 name: Daily PIB UPSC Brief Automation
 
 on:
-  schedule:
-    # Staggered off-peak UTC crons (avoiding :00/:30 congestion) so missed/dropped ticks recover automatically:
-    # 17:17 UTC = 10:47 PM IST (Primary EOD run)
-    # 17:53 UTC = 11:23 PM IST (Backup #1)
-    # 18:37 UTC = 12:07 AM IST (Backup #2)
-    # 00:19 UTC = 05:49 AM IST (Morning safety catch-up for yesterday)
-    - cron: '17 17 * * *'
-    - cron: '53 17 * * *'
-    - cron: '37 18 * * *'
-    - cron: '19 0 * * *'
+  # Triggered reliably at 9:00 PM IST via cron-job.org (GitHub's native cron caused 7+ hr midday delays)
   repository_dispatch:
     types: [run-pib-daily]
   workflow_dispatch: # Allows manual trigger from GitHub web interface anytime
