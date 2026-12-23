@@ -1,0 +1,15 @@
+{
+  "run_id": "c2e8343463a643cc80ac79beeb4d3e03",
+  "requested_date": "2026-12-23",
+  "effective_date": "2026-12-23",
+  "started_at": "2026-12-23T15:30:54.940695+00:00",
+  "status": "complete",
+  "files": {
+    "xlsx": "/home/runner/work/pib-automation/pib-automation/output/PIB_UPSC_Daily_2026-12-23.xlsx",
+    "docx": "/home/runner/work/pib-automation/pib-automation/output/PIB_UPSC_Daily_2026-12-23.docx",
+    "email_html": "/home/runner/work/pib-automation/pib-automation/output/PIB_UPSC_Daily_2026-12-23_email.html"
+  },
+  "total_releases": 131,
+  "failed_article_ids": [],
+  "run_type": "eod"
+}
